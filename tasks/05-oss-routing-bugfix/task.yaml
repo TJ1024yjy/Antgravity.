@@ -1,0 +1,12 @@
+id: 05-oss-routing-bugfix
+title: MiniWeb OSS Framework Multi-File Bugfix Suite
+category: oss-bugfix
+language: python
+framework: python3-stdlib
+difficulty: L3-L4
+smoke_test_command: python3 -m unittest discover -s tests -v
+rubric:
+  issue_104_routing_backtracking_and_methods: 25
+  issue_118_middleware_exceptions_and_multiheaders: 25
+  issue_127_negotiation_and_nested_mount: 25
+  issue_139_security_traversal_and_state_isolation: 25

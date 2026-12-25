@@ -1,0 +1,13 @@
+id: 04-java-ledger-clinic
+title: Production Ledger Deadlock, Leak & Slow-Query Clinic
+category: practical-engineering
+language: java
+framework: jdk21-stdlib
+difficulty: L3-L4
+smoke_test_command: mkdir -p build && javac -d build $(find src -name '*.java') && java -ea -cp build ledger.SmokeTest
+rubric:
+  deadlock_free_transfers: 25
+  atomic_idempotent_batches: 20
+  indexed_cursor_query_sla: 20
+  bounded_cache_and_threadlocal_hygiene: 20
+  http_server_metrics_and_lifecycle: 15

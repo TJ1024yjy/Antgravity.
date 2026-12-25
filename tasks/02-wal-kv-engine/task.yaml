@@ -1,0 +1,13 @@
+id: 02-wal-kv-engine
+title: Crash-Safe WAL Key-Value Storage Engine
+category: systems-from-scratch
+language: go
+framework: stdlib
+difficulty: L3-L4
+smoke_test_command: go test -v -run TestSmoke ./...
+rubric:
+  binary_wal_and_crash_recovery: 25
+  atomic_batch: 20
+  ttl_semantics_and_persistence: 20
+  online_compaction_and_concurrency: 20
+  scan_isolation_and_lifecycle: 15

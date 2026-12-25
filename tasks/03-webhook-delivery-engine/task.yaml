@@ -1,0 +1,13 @@
+id: 03-webhook-delivery-engine
+title: Reliable Async Webhook Delivery Engine
+category: practical-engineering
+language: typescript
+framework: node22-stdlib
+difficulty: L3
+smoke_test_command: node --test tests/smoke.test.ts
+rubric:
+  hmac_signing_and_rotation: 20
+  dedup_and_concurrency_fairness: 20
+  retry_timeout_and_status_classification: 25
+  circuit_breaker: 20
+  dlq_persistence_and_shutdown: 15
