@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class CreateUserRequest(BaseModel):
@@ -18,6 +18,13 @@ class CreateOrderRequest(BaseModel):
     product_id: str
     quantity: int
     note: str = ""
+
+    @field_validator("quantity")
+    @classmethod
+    def validate_quantity(cls, value: int) -> int:
+        if isinstance(value, bool) or value < 1:
+            raise ValueError("quantity must be a positive integer >= 1")
+        return value
 
 
 class OrderResponse(BaseModel):
