@@ -1,22 +1,22 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
 
 
 class CreateUserRequest(BaseModel):
     id: str
     name: str
-    balance_cents: int
+    balance_cents: int = Field(ge=0)
 
 
 class CreateProductRequest(BaseModel):
     id: str
     name: str
-    price_cents: int
-    stock: int
+    price_cents: int = Field(ge=0)
+    stock: int = Field(ge=0)
 
 
 class CreateOrderRequest(BaseModel):
     product_id: str
-    quantity: int
+    quantity: StrictInt = Field(ge=1)
     note: str = ""
 
 
