@@ -1,0 +1,13 @@
+id: 01-flash-sale-ledger
+title: Flash Sale & Order Ledger Service
+category: practical-engineering
+language: python
+framework: fastapi-sqlite
+difficulty: L2-L3
+smoke_test_command: python3 -m unittest discover -s tests -v
+rubric:
+  concurrency_and_consistency: 25
+  persistent_idempotency: 25
+  state_machine_and_races: 20
+  security_and_access_control: 15
+  ledger_query_and_summary: 15
