@@ -2,18 +2,25 @@ package ledger;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Legacy ledger engine exhibiting classic production bugs:
- * - AB-BA lock ordering deadlock under concurrent bidirectional transfers
- * - Non-atomic, non-idempotent settlement batches
- * - O(N log N) full-scan ledger query with fragile offset pagination
- * - Unbounded audit cache
+ * Production ledger engine.
+ *
+ * Concurrency model: a single engine-level lock serializes all balance
+ * mutations (transfer / settlement batch / entry injection). This makes
+ * AB-BA deadlocks structurally impossible, keeps the system total
+ * conserved at every observable point, and gives settlement batches
+ * trivial all-or-nothing semantics. Per-account entries live in TreeMaps
+ * keyed by (timestampMs, txId) so keyset pagination queries are
+ * O(log n + limit) instead of full scans.
  */
 public class LedgerEngine {
     static final class Account {
@@ -26,10 +33,24 @@ public class LedgerEngine {
         }
     }
 
+    /** Composite sort key: (timestampMs ASC, txId ASC) total order. */
+    private record EntryKey(long timestampMs, String txId)
+            implements Comparable<EntryKey> {
+        @Override
+        public int compareTo(EntryKey o) {
+            int c = Long.compare(timestampMs, o.timestampMs);
+            return c != 0 ? c : txId.compareTo(o.txId);
+        }
+    }
+
     private final ConcurrentHashMap<String, Account> accounts = new ConcurrentHashMap<>();
-    private final List<LedgerEntry> allEntries = Collections.synchronizedList(new ArrayList<>());
+    private final ConcurrentHashMap<String, TreeMap<EntryKey, LedgerEntry>> entriesByAccount =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<String>> committedBatches =
+            new ConcurrentHashMap<>();
     private final AuditCache auditCache;
     private final AtomicLong txSeq = new AtomicLong(0);
+    private final ReentrantLock engineLock = new ReentrantLock();
 
     public LedgerEngine() {
         this(1024);
@@ -46,27 +67,38 @@ public class LedgerEngine {
         if (initialBalanceCents < 0) {
             throw new IllegalArgumentException("initialBalanceCents must be >= 0");
         }
-        accounts.put(accountId, new Account(accountId, initialBalanceCents));
+        engineLock.lock();
+        try {
+            accounts.put(accountId, new Account(accountId, initialBalanceCents));
+        } finally {
+            engineLock.unlock();
+        }
     }
 
     public long getBalance(String accountId) {
-        Account acc = accounts.get(accountId);
-        if (acc == null) {
-            throw new LedgerException("Account not found: " + accountId);
-        }
-        synchronized (acc) {
+        engineLock.lock();
+        try {
+            Account acc = accounts.get(accountId);
+            if (acc == null) {
+                throw new LedgerException("Account not found: " + accountId);
+            }
             return acc.balanceCents;
+        } finally {
+            engineLock.unlock();
         }
     }
 
     public long getTotalSystemBalance() {
-        long sum = 0;
-        for (Account acc : accounts.values()) {
-            synchronized (acc) {
+        engineLock.lock();
+        try {
+            long sum = 0;
+            for (Account acc : accounts.values()) {
                 sum += acc.balanceCents;
             }
+            return sum;
+        } finally {
+            engineLock.unlock();
         }
-        return sum;
     }
 
     public String transfer(String fromAccountId, String toAccountId, long amountCents, String note) {
@@ -76,47 +108,138 @@ public class LedgerEngine {
         if (amountCents <= 0) {
             throw new IllegalArgumentException("amount must be positive");
         }
-        Account from = accounts.get(fromAccountId);
-        Account to = accounts.get(toAccountId);
-        if (from == null || to == null) {
-            throw new LedgerException("Account not found");
+        if (fromAccountId.equals(toAccountId)) {
+            throw new IllegalArgumentException("self transfer forbidden");
         }
 
-        // Classic AB-BA deadlock bug: locks from then to without canonical ordering
-        synchronized (from) {
-            try {
-                Thread.sleep(0, 50_000);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
+        engineLock.lock();
+        try {
+            Account from = accounts.get(fromAccountId);
+            Account to = accounts.get(toAccountId);
+            if (from == null || to == null) {
+                throw new LedgerException("Account not found");
             }
-            synchronized (to) {
-                if (from.balanceCents < amountCents) {
-                    throw new LedgerException("Insufficient balance");
-                }
-                from.balanceCents -= amountCents;
-                to.balanceCents += amountCents;
+            if (from.balanceCents < amountCents) {
+                throw new LedgerException("Insufficient balance");
             }
-        }
+            from.balanceCents -= amountCents;
+            to.balanceCents += amountCents;
 
-        String txId = String.format("tx-%012d", txSeq.incrementAndGet());
-        long now = System.currentTimeMillis();
-        String safeNote = note == null ? "" : note;
-        allEntries.add(new LedgerEntry(txId, fromAccountId, toAccountId, -amountCents, now, safeNote));
-        allEntries.add(new LedgerEntry(txId, toAccountId, fromAccountId, amountCents, now, safeNote));
-        auditCache.put(txId, (txId + ":" + fromAccountId + "->" + toAccountId + ":" + amountCents).getBytes(StandardCharsets.UTF_8));
-        return txId;
+            String txId = newTxId();
+            long now = System.currentTimeMillis();
+            String safeNote = note == null ? "" : note;
+            insertEntryLocked(fromAccountId,
+                    new LedgerEntry(txId, fromAccountId, toAccountId, -amountCents, now, safeNote));
+            insertEntryLocked(toAccountId,
+                    new LedgerEntry(txId, toAccountId, fromAccountId, amountCents, now, safeNote));
+            auditCache.put(txId, auditPayload(txId, fromAccountId, toAccountId, amountCents));
+            return txId;
+        } finally {
+            engineLock.unlock();
+        }
     }
 
     public List<String> applySettlementBatch(String batchId, List<TransferInstruction> instructions) {
         if (batchId == null || batchId.isBlank()) {
             throw new IllegalArgumentException("batchId required");
         }
-        // Bug: non-atomic, non-idempotent!
-        List<String> txIds = new ArrayList<>();
-        for (TransferInstruction ins : instructions) {
-            txIds.add(transfer(ins.fromAccountId(), ins.toAccountId(), ins.amountCents(), ins.note()));
+        if (instructions == null) {
+            throw new IllegalArgumentException("instructions required");
         }
-        return txIds;
+        List<String> committed = committedBatches.get(batchId);
+        if (committed != null) {
+            return committed;
+        }
+
+        // Structural validation before touching any state.
+        for (TransferInstruction ins : instructions) {
+            if (ins == null) {
+                throw new IllegalArgumentException("null instruction in batch");
+            }
+            if (ins.fromAccountId() == null || ins.toAccountId() == null) {
+                throw new IllegalArgumentException("account ids required");
+            }
+            if (ins.amountCents() <= 0) {
+                throw new IllegalArgumentException("amount must be positive");
+            }
+            if (ins.fromAccountId().equals(ins.toAccountId())) {
+                throw new IllegalArgumentException("self transfer forbidden");
+            }
+        }
+
+        engineLock.lock();
+        try {
+            committed = committedBatches.get(batchId);
+            if (committed != null) {
+                return committed;
+            }
+
+            // Simulate sequentially (supports in-batch chained transfers:
+            // B receives 100 in step 1 and can spend it in step 2), while
+            // mutating nothing until the whole batch is proven valid.
+            Map<String, Long> simulated = new HashMap<>();
+            for (TransferInstruction ins : instructions) {
+                long fromCurrent = simulatedBalance(simulated, ins.fromAccountId());
+                long toCurrent = simulatedBalance(simulated, ins.toAccountId());
+                if (fromCurrent < ins.amountCents()) {
+                    throw new LedgerException("Insufficient balance in batch: "
+                            + ins.fromAccountId());
+                }
+                simulated.put(ins.fromAccountId(), fromCurrent - ins.amountCents());
+                simulated.put(ins.toAccountId(), toCurrent + ins.amountCents());
+            }
+
+            // Commit atomically; failure paths above never mutated state,
+            // and failed batchIds stay unpolluted for later retry.
+            List<String> txIds = new ArrayList<>(instructions.size());
+            long now = System.currentTimeMillis();
+            for (TransferInstruction ins : instructions) {
+                Account from = accounts.get(ins.fromAccountId());
+                Account to = accounts.get(ins.toAccountId());
+                if (from == null || to == null) {
+                    throw new LedgerException("Account not found");
+                }
+                from.balanceCents -= ins.amountCents();
+                to.balanceCents += ins.amountCents();
+                String txId = newTxId();
+                String safeNote = ins.note() == null ? "" : ins.note();
+                insertEntryLocked(ins.fromAccountId(), new LedgerEntry(
+                        txId, ins.fromAccountId(), ins.toAccountId(), -ins.amountCents(), now, safeNote));
+                insertEntryLocked(ins.toAccountId(), new LedgerEntry(
+                        txId, ins.toAccountId(), ins.fromAccountId(), ins.amountCents(), now, safeNote));
+                auditCache.put(txId, auditPayload(txId, ins.fromAccountId(), ins.toAccountId(),
+                        ins.amountCents()));
+                txIds.add(txId);
+            }
+            List<String> immutable = List.copyOf(txIds);
+            committedBatches.put(batchId, immutable);
+            return immutable;
+        } finally {
+            engineLock.unlock();
+        }
+    }
+
+    private long simulatedBalance(Map<String, Long> simulated, String accountId) {
+        Account acc = accounts.get(accountId);
+        if (acc == null) {
+            throw new LedgerException("Account not found");
+        }
+        Long delta = simulated.get(accountId);
+        return delta != null ? acc.balanceCents + delta : acc.balanceCents;
+    }
+
+    private static byte[] auditPayload(String txId, String from, String to, long amount) {
+        return (txId + ":" + from + "->" + to + ":" + amount).getBytes(StandardCharsets.UTF_8);
+    }
+
+    private String newTxId() {
+        return String.format("tx-%012d", txSeq.incrementAndGet());
+    }
+
+    private void insertEntryLocked(String accountId, LedgerEntry e) {
+        TreeMap<EntryKey, LedgerEntry> map =
+                entriesByAccount.computeIfAbsent(accountId, k -> new TreeMap<>());
+        map.put(new EntryKey(e.timestampMs(), e.txId()), e);
     }
 
     public String recordEntryForTesting(
@@ -126,9 +249,16 @@ public class LedgerEngine {
             long timestampMs,
             String note
     ) {
-        String txId = String.format("tx-%012d", txSeq.incrementAndGet());
-        allEntries.add(new LedgerEntry(txId, accountId, counterpartyId, deltaCents, timestampMs, note == null ? "" : note));
-        return txId;
+        engineLock.lock();
+        try {
+            String txId = newTxId();
+            insertEntryLocked(accountId, new LedgerEntry(
+                    txId, accountId, counterpartyId, deltaCents, timestampMs,
+                    note == null ? "" : note));
+            return txId;
+        } finally {
+            engineLock.unlock();
+        }
     }
 
     public PageResult queryLedger(
@@ -141,30 +271,74 @@ public class LedgerEngine {
         if (limit < 1 || limit > 200) {
             throw new IllegalArgumentException("limit out of bounds");
         }
-        // Bug: linear full scan of all accounts' entries + fragile offset cursor
-        List<LedgerEntry> matched = new ArrayList<>();
-        synchronized (allEntries) {
-            for (LedgerEntry e : allEntries) {
-                if (e.accountId().equals(accountId)
-                        && e.timestampMs() >= fromEpochMs
-                        && e.timestampMs() <= toEpochMs) {
-                    matched.add(e);
-                }
-            }
-        }
-        matched.sort(Comparator.comparingLong(LedgerEntry::timestampMs).reversed()
-                .thenComparing(LedgerEntry::txId, Comparator.reverseOrder()));
+        Cursor c = parseCursor(cursor);
 
-        int offset = 0;
-        if (cursor != null && !cursor.isEmpty()) {
-            offset = Integer.parseInt(cursor);
+        engineLock.lock();
+        try {
+            TreeMap<EntryKey, LedgerEntry> map = entriesByAccount.get(accountId);
+            if (map == null || map.isEmpty()) {
+                return new PageResult(List.of(), null);
+            }
+
+            // Ascending range [from, to]; keyset pagination narrows the
+            // upper bound to the cursor position (exclusive), so pages
+            // stay stable even while new entries are inserted.
+            EntryKey lower = new EntryKey(fromEpochMs, "");
+            NavigableMap<EntryKey, LedgerEntry> range =
+                    (toEpochMs == Long.MAX_VALUE)
+                            ? map.tailMap(lower, true)
+                            : map.subMap(lower, true, new EntryKey(toEpochMs + 1, ""), false);
+            if (c != null) {
+                range = range.headMap(c.toKey(), false);
+            }
+
+            List<LedgerEntry> items = new ArrayList<>(Math.min(limit, 64));
+            EntryKey lastKey = null;
+            var it = range.descendingMap().entrySet().iterator();
+            for (int count = 0; count < limit && it.hasNext(); count++) {
+                var e = it.next();
+                items.add(e.getValue());
+                lastKey = e.getKey();
+            }
+            if (items.isEmpty()) {
+                return new PageResult(List.of(), null);
+            }
+            String nextCursor = it.hasNext() ? encodeCursor(lastKey) : null;
+            return new PageResult(items, nextCursor);
+        } finally {
+            engineLock.unlock();
         }
-        int end = Math.min(offset + limit, matched.size());
-        List<LedgerEntry> page = offset >= matched.size()
-                ? List.of()
-                : new ArrayList<>(matched.subList(offset, end));
-        String nextCursor = end < matched.size() ? String.valueOf(end) : null;
-        return new PageResult(page, nextCursor);
+    }
+
+    private record Cursor(long timestampMs, String txId) {
+        EntryKey toKey() {
+            return new EntryKey(timestampMs, txId);
+        }
+    }
+
+    private static Cursor parseCursor(String cursor) {
+        if (cursor == null || cursor.isEmpty()) {
+            return null;
+        }
+        int idx = cursor.indexOf(':');
+        if (idx <= 0 || idx == cursor.length() - 1) {
+            throw new IllegalArgumentException("invalid cursor format");
+        }
+        long ts;
+        try {
+            ts = Long.parseLong(cursor.substring(0, idx));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("invalid cursor format");
+        }
+        String txPart = cursor.substring(idx + 1);
+        if (txPart.isBlank()) {
+            throw new IllegalArgumentException("invalid cursor format");
+        }
+        return new Cursor(ts, txPart);
+    }
+
+    private static String encodeCursor(EntryKey key) {
+        return key.timestampMs() + ":" + key.txId();
     }
 
     public int getAuditCacheSize() {

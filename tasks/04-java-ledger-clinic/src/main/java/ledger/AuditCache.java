@@ -1,33 +1,44 @@
 package ledger;
 
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * Legacy audit cache with unbounded memory growth and ThreadLocal leak.
+ * Bounded, thread-safe LRU audit cache plus a leak-free request context.
  */
 public class AuditCache {
     private static final ThreadLocal<String> REQUEST_ID = new ThreadLocal<>();
 
     private final int maxEntries;
-    private final ConcurrentHashMap<String, byte[]> store = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> store;
 
     public AuditCache(int maxEntries) {
         if (maxEntries < 1) {
             throw new IllegalArgumentException("maxEntries must be >= 1");
         }
         this.maxEntries = maxEntries;
+        this.store = new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+                return size() > maxEntries;
+            }
+        };
     }
 
-    public void put(String key, byte[] value) {
-        store.put(key, value);
+    public synchronized void put(String key, byte[] value) {
+        store.put(key, value == null ? new byte[0] : value);
+        // removeEldestEntry guarantees size() <= maxEntries.
     }
 
-    public byte[] get(String key) {
-        return store.get(key);
+    public synchronized byte[] get(String key) {
+        byte[] value = store.get(key);
+        // Defensive copy so callers cannot mutate cached payloads; the
+        // get itself refreshes LRU recency.
+        return value == null ? null : value.clone();
     }
 
-    public int size() {
+    public synchronized int size() {
         return store.size();
     }
 
@@ -39,9 +50,22 @@ public class AuditCache {
         return REQUEST_ID.get();
     }
 
+    /**
+     * Runs action with the given requestId bound to the current thread.
+     * The previous context (if any) is restored on exit and no residual
+     * value leaks to the next task pooled on this thread.
+     */
     public static <T> T withRequestContext(String requestId, Supplier<T> action) {
+        String previous = REQUEST_ID.get();
         REQUEST_ID.set(requestId);
-        // Bug: never cleans up ThreadLocal!
-        return action.get();
+        try {
+            return action.get();
+        } finally {
+            if (previous != null) {
+                REQUEST_ID.set(previous);
+            } else {
+                REQUEST_ID.remove();
+            }
+        }
     }
 }
