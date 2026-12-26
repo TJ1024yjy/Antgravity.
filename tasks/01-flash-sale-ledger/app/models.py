@@ -1,23 +1,32 @@
-from pydantic import BaseModel
+from typing import Annotated
+
+from pydantic import BaseModel, Field, StrictStr, field_validator
+
+MAX_SQLITE_INT = 1 << 62
 
 
 class CreateUserRequest(BaseModel):
-    id: str
-    name: str
-    balance_cents: int
+    id: Annotated[str, Field(strict=True, min_length=1)]
+    name: StrictStr
+    balance_cents: Annotated[int, Field(strict=True, ge=0, le=MAX_SQLITE_INT)]
 
 
 class CreateProductRequest(BaseModel):
-    id: str
-    name: str
-    price_cents: int
-    stock: int
+    id: Annotated[str, Field(strict=True, min_length=1)]
+    name: StrictStr
+    price_cents: Annotated[int, Field(strict=True, ge=0, le=MAX_SQLITE_INT)]
+    stock: Annotated[int, Field(strict=True, ge=0, le=MAX_SQLITE_INT)]
 
 
 class CreateOrderRequest(BaseModel):
-    product_id: str
-    quantity: int
-    note: str = ""
+    product_id: StrictStr
+    quantity: Annotated[int, Field(strict=True, ge=1)]
+    note: StrictStr | None = ""
+
+    @field_validator("note", mode="after")
+    @classmethod
+    def _normalize_note(cls, v: str | None) -> str:
+        return "" if v is None else v
 
 
 class OrderResponse(BaseModel):
