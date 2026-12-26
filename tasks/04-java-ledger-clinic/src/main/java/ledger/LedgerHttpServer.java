@@ -7,61 +7,129 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Legacy HTTP server with unbounded per-request threads and non-atomic counters.
+ * Bounded-thread-pool HTTP server with atomic request metrics and clean shutdown.
  */
 public class LedgerHttpServer implements AutoCloseable {
     private final LedgerEngine engine;
     private final int port;
     private final int maxThreads;
-    private HttpServer server;
-    private long totalRequests = 0; // Bug: non-atomic!
+    private final AtomicLong totalRequests = new AtomicLong(0);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    private volatile HttpServer server;
+    private volatile ExecutorService executor;
 
     public LedgerHttpServer(LedgerEngine engine, int port, int maxThreads) {
-        this.engine = engine;
+        this.engine = Objects.requireNonNull(engine, "engine required");
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("invalid port: " + port);
+        }
+        if (maxThreads < 1) {
+            throw new IllegalArgumentException("maxThreads must be >= 1");
+        }
         this.port = port;
         this.maxThreads = maxThreads;
     }
 
-    public int start() throws IOException {
-        server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
-        // Bug: spawns a brand new thread for every single request (unbounded)!
-        server.setExecutor(command -> new Thread(command).start());
+    public synchronized int start() throws IOException {
+        if (server != null) {
+            return server.getAddress().getPort();
+        }
+        closed.set(false);
+        AtomicInteger threadIdx = new AtomicInteger(0);
+        ExecutorService pool = Executors.newFixedThreadPool(maxThreads, runnable -> {
+            Thread t = new Thread(runnable, "ledger-http-" + threadIdx.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
 
-        server.createContext("/health", exchange -> {
-            totalRequests++;
+        HttpServer srv;
+        try {
+            srv = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
+        } catch (IOException e) {
+            pool.shutdownNow();
+            throw e;
+        }
+        srv.setExecutor(pool);
+
+        srv.createContext("/health", exchange -> {
+            totalRequests.incrementAndGet();
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                writeJson(exchange, 405, "{\"error\":\"method not allowed\"}");
+                return;
+            }
             writeJson(exchange, 200, "{\"status\":\"ok\"}");
         });
 
-        server.createContext("/metrics", exchange -> {
-            totalRequests++;
-            writeJson(exchange, 200, "{\"totalRequests\":" + totalRequests + "}");
+        srv.createContext("/metrics", exchange -> {
+            long count = totalRequests.incrementAndGet();
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                writeJson(exchange, 405, "{\"error\":\"method not allowed\"}");
+                return;
+            }
+            writeJson(exchange, 200, "{\"totalRequests\":" + count + "}");
         });
 
-        server.createContext("/accounts/", exchange -> {
-            totalRequests++;
+        srv.createContext("/accounts/", exchange -> {
+            totalRequests.incrementAndGet();
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                writeJson(exchange, 405, "{\"error\":\"method not allowed\"}");
+                return;
+            }
             String path = exchange.getRequestURI().getPath();
-            String accountId = path.substring("/accounts/".length());
+            String accountId = path.length() > "/accounts/".length()
+                    ? path.substring("/accounts/".length())
+                    : "";
+            if (accountId.isEmpty() || accountId.contains("/")) {
+                writeJson(exchange, 404, "{\"error\":\"not found\"}");
+                return;
+            }
             try {
                 long bal = engine.getBalance(accountId);
                 writeJson(exchange, 200,
-                        "{\"accountId\":\"" + accountId + "\",\"balanceCents\":" + bal + "}");
-            } catch (LedgerException e) {
+                        "{\"accountId\":\"" + escapeJson(accountId) + "\",\"balanceCents\":" + bal + "}");
+            } catch (LedgerException | IllegalArgumentException e) {
                 writeJson(exchange, 404, "{\"error\":\"not found\"}");
             }
         });
 
-        server.start();
-        return server.getAddress().getPort();
+        this.executor = pool;
+        this.server = srv;
+        srv.start();
+        return srv.getAddress().getPort();
     }
 
     public long getTotalRequests() {
-        return totalRequests;
+        return totalRequests.get();
     }
 
     public int getActiveThreadsBound() {
-        return Integer.MAX_VALUE;
+        return maxThreads;
+    }
+
+    private static String escapeJson(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private void writeJson(HttpExchange exchange, int status, String body) throws IOException {
@@ -70,13 +138,33 @@ public class LedgerHttpServer implements AutoCloseable {
         exchange.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
+        } finally {
+            exchange.close();
         }
     }
 
     @Override
-    public void close() {
-        if (server != null) {
-            server.stop(0);
+    public synchronized void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        HttpServer srv = this.server;
+        this.server = null;
+        if (srv != null) {
+            srv.stop(0);
+        }
+        ExecutorService pool = this.executor;
+        this.executor = null;
+        if (pool != null) {
+            pool.shutdown();
+            try {
+                if (!pool.awaitTermination(2, TimeUnit.SECONDS)) {
+                    pool.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                pool.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }
