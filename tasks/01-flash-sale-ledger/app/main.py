@@ -1,6 +1,11 @@
-from datetime import datetime, timezone
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
 import os
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, Header, HTTPException, Query
 
@@ -14,6 +19,15 @@ from app.models import (
     OrderSearchResponse,
     UserSummaryResponse,
 )
+
+
+ORDER_SELECT = """
+    SELECT o.*, p.name AS product_name
+    FROM orders o
+    JOIN products p ON p.id = o.product_id
+"""
+
+VALID_ORDER_STATUSES = {"PAID", "SHIPPED", "CANCELED"}
 
 
 def _now_iso() -> str:
@@ -35,6 +49,39 @@ def _row_to_order(row) -> OrderResponse:
     )
 
 
+def _require_user(x_user_id: str | None) -> str:
+    if x_user_id is None or not x_user_id.strip():
+        raise HTTPException(status_code=401, detail="missing X-User-Id header")
+    return x_user_id
+
+
+def _require_admin(x_admin_token: str | None) -> None:
+    expected_token = os.environ.get("ADMIN_TOKEN", "dev-admin-token")
+    provided = x_admin_token or ""
+    if not hmac.compare_digest(provided, expected_token):
+        raise HTTPException(status_code=403, detail="invalid admin token")
+
+
+def _request_fingerprint(payload: CreateOrderRequest) -> str:
+    semantic_body = {
+        "product_id": payload.product_id,
+        "quantity": payload.quantity,
+        "note": payload.note,
+    }
+    encoded = json.dumps(
+        semantic_body,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _like_literal(value: str) -> str:
+    # 参数化解决 SQL 注入；转义 LIKE 元字符，使 % 和 _ 按普通子串匹配。
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def create_app(db_path: str | None = None) -> FastAPI:
     resolved_db = db_path or os.environ.get("DATABASE_PATH", "flash_sale.db")
     init_db(resolved_db)
@@ -44,22 +91,21 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def _fetch_order_with_product(order_id: str):
         conn = get_connection(resolved_db)
         try:
-            row = conn.execute(
-                """
-                SELECT o.*, p.name AS product_name
-                FROM orders o
-                JOIN products p ON p.id = o.product_id
-                WHERE o.id = ?
-                """,
+            return conn.execute(
+                f"{ORDER_SELECT} WHERE o.id = ?",
                 (order_id,),
             ).fetchone()
-            return row
         finally:
             conn.close()
 
     @application.post("/admin/users", status_code=201)
-    def upsert_user(payload: CreateUserRequest):
+    def upsert_user(
+        payload: CreateUserRequest,
+        x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    ):
+        _require_admin(x_admin_token)
         conn = get_connection(resolved_db)
+        committed = False
         try:
             conn.execute(
                 """
@@ -72,17 +118,25 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 (payload.id, payload.name, payload.balance_cents),
             )
             conn.commit()
+            committed = True
             return {
                 "id": payload.id,
                 "name": payload.name,
                 "balance_cents": payload.balance_cents,
             }
         finally:
+            if not committed:
+                conn.rollback()
             conn.close()
 
     @application.post("/admin/products", status_code=201)
-    def upsert_product(payload: CreateProductRequest):
+    def upsert_product(
+        payload: CreateProductRequest,
+        x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    ):
+        _require_admin(x_admin_token)
         conn = get_connection(resolved_db)
+        committed = False
         try:
             conn.execute(
                 """
@@ -96,6 +150,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 (payload.id, payload.name, payload.price_cents, payload.stock),
             )
             conn.commit()
+            committed = True
             return {
                 "id": payload.id,
                 "name": payload.name,
@@ -103,6 +158,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "stock": payload.stock,
             }
         finally:
+            if not committed:
+                conn.rollback()
             conn.close()
 
     @application.post("/orders", response_model=OrderResponse, status_code=201)
@@ -111,59 +168,83 @@ def create_app(db_path: str | None = None) -> FastAPI:
         x_user_id: str | None = Header(default=None, alias="X-User-Id"),
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ):
-        if not x_user_id:
-            raise HTTPException(status_code=401, detail="missing X-User-Id header")
+        user_id = _require_user(x_user_id)
+        request_hash = _request_fingerprint(payload)
+        normalized_key = (
+            idempotency_key
+            if idempotency_key is not None and idempotency_key.strip()
+            else None
+        )
 
-        # Separate reads and writes (legacy implementation)
         conn = get_connection(resolved_db)
+        committed = False
         try:
+            # 所有校验、扣减、建单和幂等记录位于同一个立即获取写锁的事务中。
+            conn.execute("BEGIN IMMEDIATE")
+
             user = conn.execute(
-                "SELECT * FROM users WHERE id = ?", (x_user_id,)
+                "SELECT id, balance_cents FROM users WHERE id = ?",
+                (user_id,),
             ).fetchone()
             product = conn.execute(
-                "SELECT * FROM products WHERE id = ?", (payload.product_id,)
+                "SELECT id, name, price_cents, stock FROM products WHERE id = ?",
+                (payload.product_id,),
             ).fetchone()
-        finally:
-            conn.close()
 
-        if user is None:
-            raise HTTPException(status_code=404, detail="user not found")
-        if product is None:
-            raise HTTPException(status_code=404, detail="product not found")
+            if user is None:
+                raise HTTPException(status_code=404, detail="user not found")
+            if product is None:
+                raise HTTPException(status_code=404, detail="product not found")
 
-        total_cents = product["price_cents"] * payload.quantity
-        if product["stock"] < payload.quantity:
-            raise HTTPException(status_code=409, detail="insufficient stock")
-        if user["balance_cents"] < total_cents:
-            raise HTTPException(status_code=409, detail="insufficient balance")
+            if normalized_key is not None:
+                existing = conn.execute(
+                    """
+                    SELECT request_hash, response_json
+                    FROM idempotency_records
+                    WHERE user_id = ? AND idempotency_key = ?
+                    """,
+                    (user_id, normalized_key),
+                ).fetchone()
 
-        # Deduct stock
-        conn = get_connection(resolved_db)
-        try:
-            conn.execute(
-                "UPDATE products SET stock = stock - ? WHERE id = ?",
-                (payload.quantity, payload.product_id),
+                if existing is not None:
+                    if existing["request_hash"] != request_hash:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="idempotency key was used with a different request",
+                        )
+                    # 已提交事务中的订单不会因后续取消/发货而改变首次下单响应。
+                    conn.rollback()
+                    committed = True
+                    return OrderResponse.model_validate_json(
+                        existing["response_json"]
+                    )
+
+            total_cents = product["price_cents"] * payload.quantity
+
+            stock_cursor = conn.execute(
+                """
+                UPDATE products
+                SET stock = stock - ?
+                WHERE id = ? AND stock >= ?
+                """,
+                (payload.quantity, payload.product_id, payload.quantity),
             )
-            conn.commit()
-        finally:
-            conn.close()
+            if stock_cursor.rowcount != 1:
+                raise HTTPException(status_code=409, detail="insufficient stock")
 
-        # Deduct balance
-        conn = get_connection(resolved_db)
-        try:
-            conn.execute(
-                "UPDATE users SET balance_cents = balance_cents - ? WHERE id = ?",
-                (total_cents, x_user_id),
+            balance_cursor = conn.execute(
+                """
+                UPDATE users
+                SET balance_cents = balance_cents - ?
+                WHERE id = ? AND balance_cents >= ?
+                """,
+                (total_cents, user_id, total_cents),
             )
-            conn.commit()
-        finally:
-            conn.close()
+            if balance_cursor.rowcount != 1:
+                raise HTTPException(status_code=409, detail="insufficient balance")
 
-        # Insert order
-        order_id = f"ord_{uuid.uuid4().hex[:16]}"
-        now = _now_iso()
-        conn = get_connection(resolved_db)
-        try:
+            order_id = f"ord_{uuid.uuid4().hex[:16]}"
+            now = _now_iso()
             conn.execute(
                 """
                 INSERT INTO orders (
@@ -174,7 +255,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 """,
                 (
                     order_id,
-                    x_user_id,
+                    user_id,
                     payload.product_id,
                     payload.quantity,
                     total_cents,
@@ -183,61 +264,119 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     now,
                 ),
             )
-            conn.commit()
-        finally:
-            conn.close()
 
-        row = _fetch_order_with_product(order_id)
-        return _row_to_order(row)
+            order_row = conn.execute(
+                f"{ORDER_SELECT} WHERE o.id = ?",
+                (order_id,),
+            ).fetchone()
+            response = _row_to_order(order_row)
+
+            if normalized_key is not None:
+                conn.execute(
+                    """
+                    INSERT INTO idempotency_records (
+                        user_id, idempotency_key, request_hash,
+                        order_id, response_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user_id,
+                        normalized_key,
+                        request_hash,
+                        order_id,
+                        response.model_dump_json(),
+                        now,
+                    ),
+                )
+
+            conn.commit()
+            committed = True
+            return response
+        finally:
+            if not committed:
+                conn.rollback()
+            conn.close()
 
     @application.get("/orders/search", response_model=OrderSearchResponse)
     def search_orders(
         q: str = Query(default=""),
         x_user_id: str | None = Header(default=None, alias="X-User-Id"),
     ):
-        if not x_user_id:
-            raise HTTPException(status_code=401, detail="missing X-User-Id header")
-
+        user_id = _require_user(x_user_id)
         conn = get_connection(resolved_db)
         try:
-            sql = (
-                "SELECT o.*, p.name AS product_name "
-                "FROM orders o JOIN products p ON p.id = o.product_id "
-                f"WHERE o.note LIKE '%{q}%' OR p.name LIKE '%{q}%' "
-                "ORDER BY o.created_at DESC"
-            )
-            rows = conn.execute(sql).fetchall()
-            return OrderSearchResponse(items=[_row_to_order(r) for r in rows])
+            if q == "":
+                rows = conn.execute(
+                    f"""
+                    {ORDER_SELECT}
+                    WHERE o.user_id = ?
+                    ORDER BY o.created_at DESC, o.id DESC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            else:
+                pattern = f"%{_like_literal(q)}%"
+                rows = conn.execute(
+                    f"""
+                    {ORDER_SELECT}
+                    WHERE o.user_id = ?
+                      AND (
+                          o.note LIKE ? ESCAPE '\\'
+                          OR p.name LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY o.created_at DESC, o.id DESC
+                    """,
+                    (user_id, pattern, pattern),
+                ).fetchall()
+
+            return OrderSearchResponse(items=[_row_to_order(row) for row in rows])
         finally:
             conn.close()
 
     @application.get("/orders", response_model=OrderListResponse)
     def list_orders(
         status: str | None = Query(default=None),
-        limit: int = Query(default=20),
-        offset: int = Query(default=0),
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
         x_user_id: str | None = Header(default=None, alias="X-User-Id"),
     ):
-        if not x_user_id:
-            raise HTTPException(status_code=401, detail="missing X-User-Id header")
+        user_id = _require_user(x_user_id)
+
+        if status is not None and status not in VALID_ORDER_STATUSES:
+            raise HTTPException(status_code=400, detail="invalid order status")
 
         conn = get_connection(resolved_db)
         try:
+            where_clause = "WHERE user_id = ?"
+            count_params: list[object] = [user_id]
+            list_params: list[object] = [user_id]
+
+            if status is not None:
+                where_clause += " AND status = ?"
+                count_params.append(status)
+                list_params.append(status)
+
+            total = conn.execute(
+                f"SELECT COUNT(*) AS count FROM orders {where_clause}",
+                tuple(count_params),
+            ).fetchone()["count"]
+
+            list_params.extend([limit, offset])
             rows = conn.execute(
-                """
-                SELECT o.*, p.name AS product_name
-                FROM orders o
-                JOIN products p ON p.id = o.product_id
+                f"""
+                {ORDER_SELECT}
                 WHERE o.user_id = ?
-                ORDER BY o.created_at DESC
+                {"AND o.status = ?" if status is not None else ""}
+                ORDER BY o.created_at DESC, o.id DESC
                 LIMIT ? OFFSET ?
                 """,
-                (x_user_id, limit, offset),
+                tuple(list_params),
             ).fetchall()
-            items = [_row_to_order(r) for r in rows]
+
             return OrderListResponse(
-                items=items,
-                total=len(items),
+                items=[_row_to_order(row) for row in rows],
+                total=total,
                 limit=limit,
                 offset=offset,
             )
@@ -249,12 +388,12 @@ def create_app(db_path: str | None = None) -> FastAPI:
         order_id: str,
         x_user_id: str | None = Header(default=None, alias="X-User-Id"),
     ):
-        if not x_user_id:
-            raise HTTPException(status_code=401, detail="missing X-User-Id header")
-
+        user_id = _require_user(x_user_id)
         row = _fetch_order_with_product(order_id)
         if row is None:
             raise HTTPException(status_code=404, detail="order not found")
+        if row["user_id"] != user_id:
+            raise HTTPException(status_code=403, detail="order belongs to another user")
         return _row_to_order(row)
 
     @application.post("/orders/{order_id}/cancel", response_model=OrderResponse)
@@ -262,97 +401,162 @@ def create_app(db_path: str | None = None) -> FastAPI:
         order_id: str,
         x_user_id: str | None = Header(default=None, alias="X-User-Id"),
     ):
-        if not x_user_id:
-            raise HTTPException(status_code=401, detail="missing X-User-Id header")
-
-        row = _fetch_order_with_product(order_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail="order not found")
-        if row["status"] != "PAID":
-            raise HTTPException(status_code=409, detail="order cannot be canceled")
-
-        now = _now_iso()
+        user_id = _require_user(x_user_id)
         conn = get_connection(resolved_db)
+        committed = False
         try:
-            conn.execute(
-                "UPDATE orders SET status = 'CANCELED', updated_at = ? WHERE id = ?",
+            conn.execute("BEGIN IMMEDIATE")
+            order = conn.execute(
+                """
+                SELECT id, user_id, product_id, quantity, total_cents, status
+                FROM orders
+                WHERE id = ?
+                """,
+                (order_id,),
+            ).fetchone()
+
+            if order is None:
+                raise HTTPException(status_code=404, detail="order not found")
+            if order["user_id"] != user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="order belongs to another user",
+                )
+            if order["status"] != "PAID":
+                raise HTTPException(
+                    status_code=409,
+                    detail="order cannot be canceled",
+                )
+
+            now = _now_iso()
+            update_cursor = conn.execute(
+                """
+                UPDATE orders
+                SET status = 'CANCELED', updated_at = ?
+                WHERE id = ? AND status = 'PAID'
+                """,
                 (now, order_id),
             )
-            conn.commit()
-        finally:
-            conn.close()
+            if update_cursor.rowcount != 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="order cannot be canceled",
+                )
 
-        conn = get_connection(resolved_db)
-        try:
             conn.execute(
                 "UPDATE products SET stock = stock + ? WHERE id = ?",
-                (row["quantity"], row["product_id"]),
+                (order["quantity"], order["product_id"]),
             )
             conn.execute(
                 "UPDATE users SET balance_cents = balance_cents + ? WHERE id = ?",
-                (row["total_cents"], row["user_id"]),
+                (order["total_cents"], order["user_id"]),
             )
+
+            row = conn.execute(
+                f"{ORDER_SELECT} WHERE o.id = ?",
+                (order_id,),
+            ).fetchone()
             conn.commit()
+            committed = True
+            return _row_to_order(row)
         finally:
+            if not committed:
+                conn.rollback()
             conn.close()
 
-        updated = _fetch_order_with_product(order_id)
-        return _row_to_order(updated)
-
-    @application.post("/admin/orders/{order_id}/ship", response_model=OrderResponse)
-    def ship_order(order_id: str):
-        row = _fetch_order_with_product(order_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail="order not found")
-        if row["status"] != "PAID":
-            raise HTTPException(status_code=409, detail="order cannot be shipped")
-
-        now = _now_iso()
+    @application.post(
+        "/admin/orders/{order_id}/ship",
+        response_model=OrderResponse,
+    )
+    def ship_order(
+        order_id: str,
+        x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    ):
+        _require_admin(x_admin_token)
         conn = get_connection(resolved_db)
+        committed = False
         try:
-            conn.execute(
-                "UPDATE orders SET status = 'SHIPPED', updated_at = ? WHERE id = ?",
+            conn.execute("BEGIN IMMEDIATE")
+            order = conn.execute(
+                "SELECT id, status FROM orders WHERE id = ?",
+                (order_id,),
+            ).fetchone()
+
+            if order is None:
+                raise HTTPException(status_code=404, detail="order not found")
+            if order["status"] != "PAID":
+                raise HTTPException(status_code=409, detail="order cannot be shipped")
+
+            now = _now_iso()
+            update_cursor = conn.execute(
+                """
+                UPDATE orders
+                SET status = 'SHIPPED', updated_at = ?
+                WHERE id = ? AND status = 'PAID'
+                """,
                 (now, order_id),
             )
-            conn.commit()
-        finally:
-            conn.close()
+            if update_cursor.rowcount != 1:
+                raise HTTPException(status_code=409, detail="order cannot be shipped")
 
-        updated = _fetch_order_with_product(order_id)
-        return _row_to_order(updated)
+            row = conn.execute(
+                f"{ORDER_SELECT} WHERE o.id = ?",
+                (order_id,),
+            ).fetchone()
+            conn.commit()
+            committed = True
+            return _row_to_order(row)
+        finally:
+            if not committed:
+                conn.rollback()
+            conn.close()
 
     @application.get("/users/me/summary", response_model=UserSummaryResponse)
     def get_user_summary(
         x_user_id: str | None = Header(default=None, alias="X-User-Id"),
     ):
-        if not x_user_id:
-            raise HTTPException(status_code=401, detail="missing X-User-Id header")
-
+        user_id = _require_user(x_user_id)
         conn = get_connection(resolved_db)
         try:
             user = conn.execute(
-                "SELECT * FROM users WHERE id = ?", (x_user_id,)
+                "SELECT id, balance_cents FROM users WHERE id = ?",
+                (user_id,),
             ).fetchone()
             if user is None:
                 raise HTTPException(status_code=404, detail="user not found")
 
-            rows = conn.execute(
-                "SELECT status, total_cents FROM orders WHERE user_id = ?",
-                (x_user_id,),
-            ).fetchall()
-
-            paid_count = sum(1 for r in rows if r["status"] == "PAID")
-            shipped_count = sum(1 for r in rows if r["status"] == "SHIPPED")
-            canceled_count = sum(1 for r in rows if r["status"] == "CANCELED")
-            total_spent = sum(r["total_cents"] for r in rows)
+            stats = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END), 0)
+                        AS paid_count,
+                    COALESCE(SUM(CASE WHEN status = 'SHIPPED' THEN 1 ELSE 0 END), 0)
+                        AS shipped_count,
+                    COALESCE(SUM(CASE WHEN status = 'CANCELED' THEN 1 ELSE 0 END), 0)
+                        AS canceled_count,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN status IN ('PAID', 'SHIPPED')
+                                THEN total_cents
+                                ELSE 0
+                            END
+                        ),
+                        0
+                    ) AS net_spent_cents
+                FROM orders
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
 
             return UserSummaryResponse(
-                user_id=x_user_id,
+                user_id=user_id,
                 balance_cents=user["balance_cents"],
-                paid_orders_count=paid_count,
-                shipped_orders_count=shipped_count,
-                canceled_orders_count=canceled_count,
-                net_spent_cents=total_spent,
+                paid_orders_count=stats["paid_count"],
+                shipped_orders_count=stats["shipped_count"],
+                canceled_orders_count=stats["canceled_count"],
+                net_spent_cents=stats["net_spent_cents"],
             )
         finally:
             conn.close()

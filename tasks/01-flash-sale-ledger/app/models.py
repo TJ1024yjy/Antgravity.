@@ -1,4 +1,6 @@
-from pydantic import BaseModel
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CreateUserRequest(BaseModel):
@@ -15,8 +17,11 @@ class CreateProductRequest(BaseModel):
 
 
 class CreateOrderRequest(BaseModel):
+    # 严格模式避免 JSON 字符串、浮点数或 bool 被静默当成合法数量。
+    model_config = ConfigDict(strict=True)
+
     product_id: str
-    quantity: int
+    quantity: int = Field(ge=1)
     note: str = ""
 
 
