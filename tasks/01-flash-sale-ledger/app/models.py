@@ -1,22 +1,36 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 
 class CreateUserRequest(BaseModel):
-    id: str
+    id: str = Field(min_length=1)
     name: str
-    balance_cents: int
+    balance_cents: StrictInt = Field(ge=0)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("id must not be blank")
+        return value
 
 
 class CreateProductRequest(BaseModel):
-    id: str
+    id: str = Field(min_length=1)
     name: str
-    price_cents: int
-    stock: int
+    price_cents: StrictInt = Field(ge=0)
+    stock: StrictInt = Field(ge=0)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("id must not be blank")
+        return value
 
 
 class CreateOrderRequest(BaseModel):
     product_id: str
-    quantity: int
+    quantity: StrictInt = Field(ge=1)
     note: str = ""
 
 
