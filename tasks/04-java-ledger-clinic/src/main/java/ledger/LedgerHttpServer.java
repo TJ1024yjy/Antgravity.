@@ -7,18 +7,30 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Legacy HTTP server with unbounded per-request threads and non-atomic counters.
+ * HTTP facade with a bounded worker pool, exact atomic request counting and
+ * leak-free shutdown.
  */
 public class LedgerHttpServer implements AutoCloseable {
     private final LedgerEngine engine;
     private final int port;
     private final int maxThreads;
     private HttpServer server;
-    private long totalRequests = 0; // Bug: non-atomic!
+    private ThreadPoolExecutor executor;
+    private final AtomicLong totalRequests = new AtomicLong(0);
 
     public LedgerHttpServer(LedgerEngine engine, int port, int maxThreads) {
+        if (engine == null) {
+            throw new IllegalArgumentException("engine required");
+        }
+        if (maxThreads < 1) {
+            throw new IllegalArgumentException("maxThreads must be >= 1");
+        }
         this.engine = engine;
         this.port = port;
         this.maxThreads = maxThreads;
@@ -26,21 +38,30 @@ public class LedgerHttpServer implements AutoCloseable {
 
     public int start() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
-        // Bug: spawns a brand new thread for every single request (unbounded)!
-        server.setExecutor(command -> new Thread(command).start());
+        executor = new ThreadPoolExecutor(
+                maxThreads, maxThreads,
+                60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "ledger-http-worker");
+                    t.setDaemon(true);
+                    return t;
+                });
+        executor.allowCoreThreadTimeOut(true);
+        server.setExecutor(executor);
 
         server.createContext("/health", exchange -> {
-            totalRequests++;
+            totalRequests.incrementAndGet();
             writeJson(exchange, 200, "{\"status\":\"ok\"}");
         });
 
         server.createContext("/metrics", exchange -> {
-            totalRequests++;
-            writeJson(exchange, 200, "{\"totalRequests\":" + totalRequests + "}");
+            long count = totalRequests.incrementAndGet();
+            writeJson(exchange, 200, "{\"totalRequests\":" + count + "}");
         });
 
         server.createContext("/accounts/", exchange -> {
-            totalRequests++;
+            totalRequests.incrementAndGet();
             String path = exchange.getRequestURI().getPath();
             String accountId = path.substring("/accounts/".length());
             try {
@@ -57,11 +78,11 @@ public class LedgerHttpServer implements AutoCloseable {
     }
 
     public long getTotalRequests() {
-        return totalRequests;
+        return totalRequests.get();
     }
 
     public int getActiveThreadsBound() {
-        return Integer.MAX_VALUE;
+        return maxThreads;
     }
 
     private void writeJson(HttpExchange exchange, int status, String body) throws IOException {
@@ -77,6 +98,19 @@ public class LedgerHttpServer implements AutoCloseable {
     public void close() {
         if (server != null) {
             server.stop(0);
+            server = null;
+        }
+        if (executor != null) {
+            executor.shutdown();
+            try {
+                if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
+                    executor.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                executor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+            executor = null;
         }
     }
 }

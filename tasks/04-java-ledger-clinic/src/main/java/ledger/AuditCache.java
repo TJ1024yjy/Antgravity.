@@ -1,34 +1,52 @@
 package ledger;
 
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.function.Supplier;
 
 /**
- * Legacy audit cache with unbounded memory growth and ThreadLocal leak.
+ * Bounded, thread-safe LRU audit cache with leak-free request context.
  */
 public class AuditCache {
     private static final ThreadLocal<String> REQUEST_ID = new ThreadLocal<>();
 
     private final int maxEntries;
-    private final ConcurrentHashMap<String, byte[]> store = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> store;
 
     public AuditCache(int maxEntries) {
         if (maxEntries < 1) {
             throw new IllegalArgumentException("maxEntries must be >= 1");
         }
         this.maxEntries = maxEntries;
+        this.store = new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+                return size() > AuditCache.this.maxEntries;
+            }
+        };
     }
 
     public void put(String key, byte[] value) {
-        store.put(key, value);
+        if (key == null) {
+            throw new IllegalArgumentException("key required");
+        }
+        byte[] copy = value == null ? null : value.clone();
+        synchronized (store) {
+            store.put(key, copy);
+        }
     }
 
     public byte[] get(String key) {
-        return store.get(key);
+        synchronized (store) {
+            byte[] v = store.get(key); // access-order: hit refreshes recency
+            return v == null ? null : v.clone();
+        }
     }
 
     public int size() {
-        return store.size();
+        synchronized (store) {
+            return store.size();
+        }
     }
 
     public int getMaxEntries() {
@@ -40,8 +58,16 @@ public class AuditCache {
     }
 
     public static <T> T withRequestContext(String requestId, Supplier<T> action) {
+        String previous = REQUEST_ID.get();
         REQUEST_ID.set(requestId);
-        // Bug: never cleans up ThreadLocal!
-        return action.get();
+        try {
+            return action.get();
+        } finally {
+            if (previous == null) {
+                REQUEST_ID.remove();
+            } else {
+                REQUEST_ID.set(previous);
+            }
+        }
     }
 }
