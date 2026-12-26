@@ -1,26 +1,92 @@
 package kv
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
+	"sync"
 	"time"
 )
 
-// Store is a naive prototype KV store using a plain-text append-only log.
-// It passes basic single-threaded smoke tests but lacks binary framing, CRC
-// validation, crash recovery, atomic batches, persistent TTL, safe online
-// compaction, defensive copying, and concurrency safety.
+type entry struct {
+	value    []byte
+	expireAt int64 // 0 means no expiration; >0 means absolute UnixNano deadline
+}
+
+var (
+	activeDirsMu sync.Mutex
+	activeDirs   = make(map[string]struct{})
+)
+
+func cloneBytes(b []byte) []byte {
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
+func acquireDirLock(dir string) (string, *os.File, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	absDir = filepath.Clean(absDir)
+
+	activeDirsMu.Lock()
+	if _, exists := activeDirs[absDir]; exists {
+		activeDirsMu.Unlock()
+		return "", nil, ErrDirLocked
+	}
+	activeDirs[absDir] = struct{}{}
+	activeDirsMu.Unlock()
+
+	lockPath := filepath.Join(absDir, ".lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		activeDirsMu.Lock()
+		delete(activeDirs, absDir)
+		activeDirsMu.Unlock()
+		return "", nil, err
+	}
+	if err := lockFileExclusive(lf); err != nil {
+		_ = lf.Close()
+		activeDirsMu.Lock()
+		delete(activeDirs, absDir)
+		activeDirsMu.Unlock()
+		return "", nil, ErrDirLocked
+	}
+	return absDir, lf, nil
+}
+
+func releaseDirLock(absDir string, lf *os.File) {
+	if lf != nil {
+		unlockFile(lf)
+		_ = lf.Close()
+	}
+	activeDirsMu.Lock()
+	delete(activeDirs, absDir)
+	activeDirsMu.Unlock()
+}
+
+// Store is a crash-safe, concurrent WAL-backed KV storage engine.
+// Lock hierarchy: compactMu -> walMu -> mu.
 type Store struct {
-	dir    string
-	opts   Options
-	file   *os.File
-	data   map[string][]byte
-	closed bool
+	dir     string
+	absDir  string
+	walPath string
+	opts    Options
+
+	compactMu sync.Mutex
+	walMu     sync.Mutex
+	mu        sync.RWMutex
+
+	file        *os.File
+	lockFile    *os.File
+	data        map[string]entry
+	compacting  bool
+	deltaFrames [][]byte
+	closed      bool
 }
 
 func Open(dir string, opts Options) (*Store, error) {
@@ -31,125 +97,225 @@ func Open(dir string, opts Options) (*Store, error) {
 		return nil, err
 	}
 
-	walPath := filepath.Join(dir, "wal.log")
+	absDir, lf, err := acquireDirLock(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	walPath := filepath.Join(absDir, "wal.log")
+	_ = os.Remove(filepath.Join(absDir, "wal.log.compact.tmp"))
+
+	data, _, err := replayWAL(walPath, opts.Now)
+	if err != nil {
+		releaseDirLock(absDir, lf)
+		return nil, err
+	}
+
 	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
+		releaseDirLock(absDir, lf)
 		return nil, err
 	}
 
-	s := &Store{
-		dir:  dir,
-		opts: opts,
-		file: f,
-		data: make(map[string][]byte),
-	}
-
-	if err := s.replay(walPath); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return s, nil
+	return &Store{
+		dir:      dir,
+		absDir:   absDir,
+		walPath:  walPath,
+		opts:     opts,
+		file:     f,
+		lockFile: lf,
+		data:     data,
+	}, nil
 }
 
-func (s *Store) replay(walPath string) error {
-	f, err := os.Open(walPath)
-	if err != nil {
+func writeAll(f *os.File, b []byte) error {
+	for len(b) > 0 {
+		n, err := f.Write(b)
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func (s *Store) applyFrame(ops []walOp) error {
+	frame := encodeFrame(ops)
+
+	s.walMu.Lock()
+	defer s.walMu.Unlock()
+
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return ErrClosed
+	}
+
+	if err := writeAll(s.file, frame); err != nil {
 		return err
 	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		parts := strings.SplitN(line, "\t", 3)
-		if len(parts) < 2 {
-			continue
-		}
-		switch parts[0] {
-		case "PUT":
-			if len(parts) == 3 {
-				s.data[parts[1]] = []byte(parts[2])
-			}
-		case "DEL":
-			delete(s.data, parts[1])
+	if s.opts.SyncWrites {
+		if err := s.file.Sync(); err != nil {
+			return err
 		}
 	}
-	return scanner.Err()
+
+	s.mu.Lock()
+	for _, op := range ops {
+		k := string(op.key)
+		switch op.typ {
+		case walOpPut:
+			s.data[k] = entry{
+				value:    op.value,
+				expireAt: op.expireAt,
+			}
+		case walOpDelete:
+			delete(s.data, k)
+		}
+	}
+	if s.compacting {
+		s.deltaFrames = append(s.deltaFrames, frame)
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *Store) Put(key, value []byte) error {
-	if s.closed {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
 		return ErrClosed
 	}
 	if len(key) == 0 {
 		return ErrEmptyKey
 	}
-	if _, err := fmt.Fprintf(s.file, "PUT\t%s\t%s\n", string(key), string(value)); err != nil {
-		return err
-	}
-	s.data[string(key)] = value
-	return nil
+	return s.applyFrame([]walOp{{
+		typ:      walOpPut,
+		expireAt: 0,
+		key:      cloneBytes(key),
+		value:    cloneBytes(value),
+	}})
 }
 
 func (s *Store) PutWithTTL(key, value []byte, ttl time.Duration) error {
-	if ttl <= 0 {
-		return ErrInvalidTTL
-	}
-	return s.Put(key, value)
-}
-
-func (s *Store) Get(key []byte) ([]byte, error) {
-	if s.closed {
-		return nil, ErrClosed
-	}
-	v, ok := s.data[string(key)]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return v, nil
-}
-
-func (s *Store) Delete(key []byte) error {
-	if s.closed {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
 		return ErrClosed
 	}
 	if len(key) == 0 {
 		return ErrEmptyKey
 	}
-	if _, err := fmt.Fprintf(s.file, "DEL\t%s\n", string(key)); err != nil {
-		return err
+	if ttl <= 0 {
+		return ErrInvalidTTL
 	}
-	delete(s.data, string(key))
-	return nil
+	expireAt := s.opts.Now().Add(ttl).UnixNano()
+	return s.applyFrame([]walOp{{
+		typ:      walOpPut,
+		expireAt: expireAt,
+		key:      cloneBytes(key),
+		value:    cloneBytes(value),
+	}})
 }
 
-func (s *Store) Batch(ops []BatchOp) error {
-	if s.closed {
-		return ErrClosed
-	}
-	for _, op := range ops {
-		switch op.Type {
-		case OpPut:
-			if err := s.Put(op.Key, op.Value); err != nil {
-				return err
-			}
-		case OpDelete:
-			if err := s.Delete(op.Key); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Store) Scan(prefix []byte) ([]KV, error) {
+func (s *Store) Get(key []byte) ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.closed {
 		return nil, ErrClosed
 	}
+	ent, ok := s.data[string(key)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if ent.expireAt != 0 && s.opts.Now().UnixNano() >= ent.expireAt {
+		return nil, ErrNotFound
+	}
+	return cloneBytes(ent.value), nil
+}
+
+func (s *Store) Delete(key []byte) error {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return ErrClosed
+	}
+	if len(key) == 0 {
+		return ErrEmptyKey
+	}
+	return s.applyFrame([]walOp{{
+		typ: walOpDelete,
+		key: cloneBytes(key),
+	}})
+}
+
+func (s *Store) Batch(ops []BatchOp) error {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return ErrClosed
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+
+	now := s.opts.Now()
+	wops := make([]walOp, 0, len(ops))
+	for _, op := range ops {
+		if len(op.Key) == 0 {
+			return ErrEmptyKey
+		}
+		switch op.Type {
+		case OpPut:
+			if op.TTL < 0 {
+				return ErrInvalidTTL
+			}
+			var expireAt int64
+			if op.TTL > 0 {
+				expireAt = now.Add(op.TTL).UnixNano()
+			}
+			wops = append(wops, walOp{
+				typ:      walOpPut,
+				expireAt: expireAt,
+				key:      cloneBytes(op.Key),
+				value:    cloneBytes(op.Value),
+			})
+		case OpDelete:
+			wops = append(wops, walOp{
+				typ: walOpDelete,
+				key: cloneBytes(op.Key),
+			})
+		default:
+			return fmt.Errorf("kv: unknown batch op type %d", op.Type)
+		}
+	}
+
+	return s.applyFrame(wops)
+}
+
+func (s *Store) Scan(prefix []byte) ([]KV, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	nowNano := s.opts.Now().UnixNano()
 	out := make([]KV, 0)
-	for k, v := range s.data {
-		if bytes.HasPrefix([]byte(k), prefix) {
-			out = append(out, KV{Key: []byte(k), Value: v})
+	for k, ent := range s.data {
+		if ent.expireAt != 0 && nowNano >= ent.expireAt {
+			continue
+		}
+		kb := []byte(k)
+		if len(prefix) == 0 || bytes.HasPrefix(kb, prefix) {
+			out = append(out, KV{
+				Key:   kb,
+				Value: cloneBytes(ent.value),
+			})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -159,16 +325,161 @@ func (s *Store) Scan(prefix []byte) ([]KV, error) {
 }
 
 func (s *Store) Compact() error {
+	s.compactMu.Lock()
+	defer s.compactMu.Unlock()
+
+	s.walMu.Lock()
+	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
+		s.walMu.Unlock()
 		return ErrClosed
 	}
+
+	nowNano := s.opts.Now().UnixNano()
+	snapshot := make([]walOp, 0, len(s.data))
+	for k, ent := range s.data {
+		if ent.expireAt != 0 && nowNano >= ent.expireAt {
+			delete(s.data, k)
+			continue
+		}
+		snapshot = append(snapshot, walOp{
+			typ:      walOpPut,
+			expireAt: ent.expireAt,
+			key:      []byte(k),
+			value:    cloneBytes(ent.value),
+		})
+	}
+	s.compacting = true
+	s.deltaFrames = nil
+	s.mu.Unlock()
+	s.walMu.Unlock()
+
+	cleanupCompacting := func() {
+		s.walMu.Lock()
+		s.mu.Lock()
+		s.compacting = false
+		s.deltaFrames = nil
+		s.mu.Unlock()
+		s.walMu.Unlock()
+	}
+
+	tmpPath := filepath.Join(s.absDir, "wal.log.compact.tmp")
+	tf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o644)
+	if err != nil {
+		cleanupCompacting()
+		return err
+	}
+
+	// Write snapshot frames outside locks so concurrent reads/writes proceed freely.
+	for _, op := range snapshot {
+		if err := writeAll(tf, encodeFrame([]walOp{op})); err != nil {
+			_ = tf.Close()
+			_ = os.Remove(tmpPath)
+			cleanupCompacting()
+			return err
+		}
+	}
+
+	// Catch up with delta frames recorded during snapshot write and atomically swap wal.log.
+	s.walMu.Lock()
+	s.mu.Lock()
+	if s.closed {
+		s.compacting = false
+		s.deltaFrames = nil
+		s.mu.Unlock()
+		s.walMu.Unlock()
+		_ = tf.Close()
+		_ = os.Remove(tmpPath)
+		return ErrClosed
+	}
+	deltas := s.deltaFrames
+	s.deltaFrames = nil
+	s.mu.Unlock()
+
+	for _, frame := range deltas {
+		if err := writeAll(tf, frame); err != nil {
+			_ = tf.Close()
+			_ = os.Remove(tmpPath)
+			s.mu.Lock()
+			s.compacting = false
+			s.mu.Unlock()
+			s.walMu.Unlock()
+			return err
+		}
+	}
+	if err := tf.Sync(); err != nil {
+		_ = tf.Close()
+		_ = os.Remove(tmpPath)
+		s.mu.Lock()
+		s.compacting = false
+		s.mu.Unlock()
+		s.walMu.Unlock()
+		return err
+	}
+	if err := tf.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		s.mu.Lock()
+		s.compacting = false
+		s.mu.Unlock()
+		s.walMu.Unlock()
+		return err
+	}
+
+	_ = s.file.Sync()
+	_ = s.file.Close()
+	if err := os.Rename(tmpPath, s.walPath); err != nil {
+		_ = os.Remove(tmpPath)
+		reopened, reopenErr := os.OpenFile(s.walPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+		if reopenErr == nil {
+			s.file = reopened
+		}
+		s.mu.Lock()
+		s.compacting = false
+		s.mu.Unlock()
+		s.walMu.Unlock()
+		return err
+	}
+
+	reopened, err := os.OpenFile(s.walPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		s.mu.Lock()
+		s.compacting = false
+		s.closed = true
+		s.mu.Unlock()
+		s.walMu.Unlock()
+		return err
+	}
+	s.file = reopened
+	s.mu.Lock()
+	s.compacting = false
+	s.mu.Unlock()
+	s.walMu.Unlock()
 	return nil
 }
 
 func (s *Store) Close() error {
+	s.walMu.Lock()
+	defer s.walMu.Unlock()
+
+	s.mu.Lock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	return s.file.Close()
+	f := s.file
+	s.file = nil
+	lf := s.lockFile
+	s.lockFile = nil
+	absDir := s.absDir
+	s.mu.Unlock()
+
+	var closeErr error
+	if f != nil {
+		_ = f.Sync()
+		closeErr = f.Close()
+	}
+	releaseDirLock(absDir, lf)
+	return closeErr
 }
