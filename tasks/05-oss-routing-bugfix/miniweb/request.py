@@ -4,7 +4,7 @@ from miniweb.headers import Headers
 
 
 class Request:
-    """HTTP Request object (contains legacy mutable-default state bleed bug)."""
+    """HTTP Request object with strictly isolated per-request params and state."""
 
     def __init__(
         self,
@@ -12,15 +12,14 @@ class Request:
         path: str,
         headers: Headers | dict[str, str] | None = None,
         body: bytes = b"",
-        params: dict[str, str] = {},
-        state: dict[str, object] = {},
+        params: dict[str, str] | None = None,
+        state: dict[str, object] | None = None,
         root_path: str = "",
     ):
         self.method = method.upper()
         self.path = path
-        self.headers = headers if isinstance(headers, Headers) else Headers(headers)
+        self.headers = headers.copy() if isinstance(headers, Headers) else Headers(headers)
         self.body = body
-        # Bug: mutable default dicts shared across requests!
-        self.params = params
-        self.state = state
+        self.params: dict[str, str] = dict(params) if params is not None else {}
+        self.state: dict[str, object] = state if state is not None else {}
         self.root_path = root_path

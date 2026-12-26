@@ -11,4 +11,4 @@ class HTTPException(Exception):
         super().__init__(detail or f"HTTP {status_code}")
         self.status_code = status_code
         self.detail = detail
-        self.headers = headers or {}
+        self.headers = dict(headers) if headers else {}
