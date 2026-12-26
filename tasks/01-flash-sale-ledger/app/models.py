@@ -1,22 +1,24 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictInt
+
+MAX_SQLITE_INT = (1 << 63) - 1
 
 
 class CreateUserRequest(BaseModel):
-    id: str
+    id: str = Field(min_length=1)
     name: str
-    balance_cents: int
+    balance_cents: int = Field(ge=0, le=MAX_SQLITE_INT)
 
 
 class CreateProductRequest(BaseModel):
-    id: str
+    id: str = Field(min_length=1)
     name: str
-    price_cents: int
-    stock: int
+    price_cents: int = Field(ge=0, le=MAX_SQLITE_INT)
+    stock: int = Field(ge=0, le=MAX_SQLITE_INT)
 
 
 class CreateOrderRequest(BaseModel):
-    product_id: str
-    quantity: int
+    product_id: str = Field(min_length=1)
+    quantity: StrictInt = Field(ge=1, le=MAX_SQLITE_INT)
     note: str = ""
 
 
