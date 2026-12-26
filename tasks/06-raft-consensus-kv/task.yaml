@@ -1,0 +1,13 @@
+id: 06-raft-consensus-kv
+title: Distributed Raft Consensus & Linearizable KV Store
+category: systems-from-scratch
+language: go
+framework: stdlib
+difficulty: L5
+smoke_test_command: go test -v -run TestSmoke ./...
+rubric:
+  election_and_partition_safety: 20
+  unreliable_log_replication: 20
+  figure8_persistence_and_crash: 20
+  snapshot_and_install_snapshot: 20
+  linearizable_kv_and_dedup: 20

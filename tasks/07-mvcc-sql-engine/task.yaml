@@ -1,0 +1,13 @@
+id: 07-mvcc-sql-engine
+title: MVCC Transactional SQL Database Engine with SSI & Deadlock Detection
+category: systems-from-scratch
+language: python
+framework: python3-stdlib
+difficulty: L5-L6
+smoke_test_command: python3 -m unittest discover -s tests -v
+rubric:
+  sql_parser_and_three_valued_nulls: 20
+  mvcc_snapshot_and_savepoints: 25
+  wait_for_graph_deadlock_and_row_locks: 20
+  serializable_write_skew_prevention: 20
+  index_sla_and_wal_persistence: 15

@@ -1,0 +1,13 @@
+id: 08-java-matching-saga
+title: Fine-Grained Concurrent Matching Engine & Crash-Recoverable Saga Orchestrator
+category: practical-engineering
+language: java
+framework: jdk21-stdlib
+difficulty: L5
+smoke_test_command: mkdir -p build && javac -d build $(find src -name '*.java') && java -ea -cp build exchange.SmokeTest
+rubric:
+  matching_and_accounting: 25
+  fine_grained_parallelism: 25
+  throughput_and_conservation: 20
+  wal_deterministic_replay: 15
+  saga_crash_recovery: 15
